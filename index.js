@@ -38,7 +38,8 @@ export default function handler(req, res) {
       '.json': 'application/json; charset=utf-8',
       '.svg': 'image/svg+xml',
       '.png': 'image/png',
-      '.jpg': 'image/jpeg'
+      '.jpg': 'image/jpeg',
+      '.ico': 'image/x-icon'
     };
     res.statusCode = 200;
     res.setHeader('Content-Type', mimeTypes[ext] || 'application/octet-stream');

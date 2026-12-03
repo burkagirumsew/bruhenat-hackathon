@@ -148,10 +148,15 @@ app.use('/css', express.static(path.join(frontendRoot, 'css')));
 app.use('/js', express.static(path.join(frontendRoot, 'js')));
 app.use('/assets', express.static(path.join(frontendRoot, 'assets')));
 
-// Public HTML Page Routes
+// Public HTML & Root Icon Routes
 app.get(['/', '/index.html'], (req, res) => res.sendFile(path.join(frontendRoot, 'index.html')));
+app.get('/apply.html', (req, res) => res.sendFile(path.join(frontendRoot, 'apply.html')));
 app.get('/verify.html', (req, res) => res.sendFile(path.join(frontendRoot, 'verify.html')));
 app.get('/ticket.html', (req, res) => res.sendFile(path.join(frontendRoot, 'ticket.html')));
+app.get('/favicon.ico', (req, res) => res.sendFile(path.join(frontendRoot, 'favicon.ico')));
+app.get('/favicon-32x32.png', (req, res) => res.sendFile(path.join(frontendRoot, 'favicon-32x32.png')));
+app.get('/favicon-16x16.png', (req, res) => res.sendFile(path.join(frontendRoot, 'favicon-16x16.png')));
+app.get('/apple-touch-icon.png', (req, res) => res.sendFile(path.join(frontendRoot, 'apple-touch-icon.png')));
 
 // 10. 404 Handler for Unmatched API Routes
 app.use('/api/*', (req, res) => {

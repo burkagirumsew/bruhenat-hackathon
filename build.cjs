@@ -38,6 +38,10 @@ const FILES_TO_COPY = [
   'apply.html',
   'ticket.html',
   'verify.html',
+  'favicon.ico',
+  'favicon-32x32.png',
+  'favicon-16x16.png',
+  'apple-touch-icon.png',
   'README.md',
   'supabase_schema_and_policies.sql'
 ];

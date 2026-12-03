@@ -824,21 +824,109 @@ window.toggleAttendeeCheckIn = async function(attendeeId, shouldCheckIn) {
   loadDashboardStats();
 };
 
+/**
+ * Fetch all records from a Supabase table using batched range pagination.
+ * Bypasses PostgREST's 1,000-row per-request limit and uses a deterministic
+ * secondary 'id' sort + ID deduplication so no rows are skipped or duplicated.
+ */
+async function fetchAllFromSupabase(client, table, selectQuery, orderColumn, ascending = false, batchSize = 500) {
+  const allRows = [];
+  const seenIds = new Set();
+  let offset = 0;
+  let totalExpected = null;
+
+  while (true) {
+    let query = client
+      .from(table)
+      .select(selectQuery, { count: 'exact' })
+      .order(orderColumn, { ascending });
+
+    if (orderColumn !== 'id') {
+      query = query.order('id', { ascending: true });
+    }
+
+    const { data, error, count } = await query.range(offset, offset + batchSize - 1);
+    if (error) {
+      throw error;
+    }
+
+    if (typeof count === 'number' && count >= 0) {
+      totalExpected = count;
+    }
+
+    if (!Array.isArray(data) || data.length === 0) {
+      break;
+    }
+
+    for (const row of data) {
+      if (row && row.id !== undefined && row.id !== null) {
+        if (seenIds.has(row.id)) continue;
+        seenIds.add(row.id);
+      }
+      allRows.push(row);
+    }
+
+    offset += data.length;
+
+    if (totalExpected !== null && offset >= totalExpected) {
+      break;
+    }
+    if (data.length < batchSize && totalExpected === null) {
+      break;
+    }
+  }
+
+  return allRows;
+}
+
+/**
+ * Fetch all attendees from the backend REST API across all pages.
+ */
+async function fetchAllAttendeesFromApi(limit = 500) {
+  const allRows = [];
+  const seenIds = new Set();
+  let page = 1;
+  let totalPages = 1;
+
+  while (page <= totalPages) {
+    const res = await fetch(`/api/admin/attendees?page=${page}&limit=${limit}`, {
+      headers: getAuthHeaders(),
+      credentials: 'include'
+    });
+    if (!res.ok) break;
+
+    const data = await res.json();
+    if (!data.success || !Array.isArray(data.attendees) || data.attendees.length === 0) {
+      break;
+    }
+
+    for (const row of data.attendees) {
+      if (row && row.id !== undefined && row.id !== null) {
+        if (seenIds.has(row.id)) continue;
+        seenIds.add(row.id);
+      }
+      allRows.push(row);
+    }
+
+    totalPages = (data.pagination && data.pagination.totalPages) ? data.pagination.totalPages : page;
+    page += 1;
+  }
+
+  return allRows;
+}
+
 async function loadAttendees() {
   const tbody = document.getElementById('attendees-table-body');
   tbody.innerHTML = `<tr><td colspan="7" style="text-align: center; padding: 2.5rem; color: var(--admin-text-muted);">Loading participants directory...</td></tr>`;
 
   let rawList = [];
 
-  // Try 1: Supabase Direct Query
+  // Try 1: Supabase Direct Paginated Query (fetches all rows past 1,000 limit)
   const client = typeof window !== 'undefined' && window.getSupabaseClient ? window.getSupabaseClient() : null;
   if (client) {
     try {
-      const { data, error } = await client
-        .from('attendees')
-        .select('*, registrations(*), teams(*)')
-        .order('created_at', { ascending: false });
-      if (!error && Array.isArray(data) && data.length > 0) {
+      const data = await fetchAllFromSupabase(client, 'attendees', '*, registrations(*), teams(*)', 'created_at', false);
+      if (Array.isArray(data) && data.length > 0) {
         rawList = data;
       }
     } catch (e) {
@@ -854,18 +942,12 @@ async function loadAttendees() {
     } catch (e) {}
   }
 
-  // Try 3: Backend API fallback if running on full server
+  // Try 3: Backend API paginated fallback if running on full server
   if (!rawList.length) {
     try {
-      const res = await fetch('/api/admin/attendees?limit=1000', {
-        headers: getAuthHeaders(),
-        credentials: 'include'
-      });
-      if (res.ok) {
-        const data = await res.json();
-        if (data.success && Array.isArray(data.attendees)) {
-          rawList = data.attendees;
-        }
+      const apiRows = await fetchAllAttendeesFromApi(500);
+      if (apiRows.length > 0) {
+        rawList = apiRows;
       }
     } catch (e) {}
   }
@@ -2162,179 +2244,194 @@ window.loadAttendanceDistribution = async function(sessionId = null) {
   }
 };
 
-// Download Attendees CSV / Excel (Zero-fail direct export)
+// Download Attendees CSV / Excel (Zero-fail paginated direct export)
+let isExportingAttendees = false;
 window.downloadAttendeesCsv = async function(format = 'csv') {
-  showToast('Gathering data for export...', 'info');
-
-  let list = [];
-
-  // 1. Check Supabase
-  const client = typeof window !== 'undefined' && window.getSupabaseClient ? window.getSupabaseClient() : null;
-  if (client) {
-    try {
-      const { data, error } = await client
-        .from('attendees')
-        .select('*, registrations(*), teams(*)')
-        .order('created_at', { ascending: false });
-      if (!error && Array.isArray(data) && data.length > 0) {
-        list = data;
-      }
-    } catch (e) {
-      console.warn('Supabase export fetch notice:', e);
-    }
-  }
-
-  // 2. Check local storage if Supabase returned nothing or offline
-  if (!list.length) {
-    try {
-      const local = JSON.parse(localStorage.getItem('bruh_enat_submitted_roster') || '[]');
-      if (local.length > 0) list = local;
-    } catch (e) {}
-  }
-
-  // 3. Fallback to currently rendered state data
-  if (!list.length && state.attendees.currentData && state.attendees.currentData.length > 0) {
-    list = state.attendees.currentData;
-  }
-
-  if (!list.length) {
-    showToast('No registered attendees found to export.', 'warning');
+  if (isExportingAttendees) {
+    showToast('Export already in progress, please wait...', 'info');
     return;
   }
+  isExportingAttendees = true;
 
-  // Apply current active filters if any
-  let exportData = [...list];
-  if (state.attendees.status === 'CHECKED_IN') {
-    exportData = exportData.filter(a => (a.checkInCount > 0 || a.check_in_count > 0 || a.checkedIn));
-  } else if (state.attendees.status === 'NOT_CHECKED_IN') {
-    exportData = exportData.filter(a => !(a.checkInCount > 0 || a.check_in_count > 0 || a.checkedIn));
-  }
+  try {
+    showToast('Gathering all participant records for export...', 'info');
 
-  if (state.attendees.pathway) {
-    exportData = exportData.filter(a => {
-      const p = (a.pathway || a.registrations?.pathway || a.registration?.pathway || '').toUpperCase();
-      return p === state.attendees.pathway.toUpperCase();
+    let list = [];
+
+    // 1. Check Supabase with full pagination (bypasses 1,000-row API limit)
+    const client = typeof window !== 'undefined' && window.getSupabaseClient ? window.getSupabaseClient() : null;
+    if (client) {
+      try {
+        const data = await fetchAllFromSupabase(client, 'attendees', '*, registrations(*), teams(*)', 'created_at', false);
+        if (Array.isArray(data) && data.length > 0) {
+          list = data;
+        }
+      } catch (e) {
+        console.warn('Supabase export fetch notice:', e);
+      }
+    }
+
+    // 2. Fallback to paginated Backend API if running on Express server
+    if (!list.length) {
+      try {
+        const apiRows = await fetchAllAttendeesFromApi(500);
+        if (apiRows.length > 0) {
+          list = apiRows;
+        }
+      } catch (e) {}
+    }
+
+    // 3. Check local storage if remote sources returned nothing or offline
+    if (!list.length) {
+      try {
+        const local = JSON.parse(localStorage.getItem('bruh_enat_submitted_roster') || '[]');
+        if (local.length > 0) list = local;
+      } catch (e) {}
+    }
+
+    // 4. Fallback to currently rendered state data
+    if (!list.length && state.attendees.currentData && state.attendees.currentData.length > 0) {
+      list = state.attendees.currentData;
+    }
+
+    if (!list.length) {
+      showToast('No registered attendees found to export.', 'warning');
+      return;
+    }
+
+    // Apply current active filters if any
+    let exportData = [...list];
+    if (state.attendees.status === 'CHECKED_IN') {
+      exportData = exportData.filter(a => (a.checkInCount > 0 || a.check_in_count > 0 || a.checkedIn));
+    } else if (state.attendees.status === 'NOT_CHECKED_IN') {
+      exportData = exportData.filter(a => !(a.checkInCount > 0 || a.check_in_count > 0 || a.checkedIn));
+    }
+
+    if (state.attendees.pathway) {
+      exportData = exportData.filter(a => {
+        const p = (a.pathway || a.registrations?.pathway || a.registration?.pathway || '').toUpperCase();
+        return p === state.attendees.pathway.toUpperCase();
+      });
+    }
+
+    if (state.attendees.track) {
+      exportData = exportData.filter(a => {
+        const t = (a.track || a.preferred_track || '').toLowerCase();
+        return t.includes(state.attendees.track.toLowerCase());
+      });
+    }
+
+    if (state.attendees.search) {
+      const s = state.attendees.search.toLowerCase().trim();
+      exportData = exportData.filter(a => {
+        const name = (a.fullName || a.full_name || '').toLowerCase();
+        const email = (a.email || '').toLowerCase();
+        const phone = (a.phone || '').toLowerCase();
+        const ref = (a.referenceCode || a.registrations?.reference_code || a.registration?.referenceCode || '').toLowerCase();
+        const team = (a.teamName || a.teams?.team_name || a.team?.teamName || '').toLowerCase();
+        return name.includes(s) || email.includes(s) || phone.includes(s) || ref.includes(s) || team.includes(s);
+      });
+    }
+
+    const headers = [
+      'Reference Code',
+      'Pathway',
+      'Full Name',
+      'Gender',
+      'Email Address',
+      'Phone Number',
+      'City',
+      'Primary Discipline',
+      'Experience Level',
+      'Innovation Track',
+      'Team Name',
+      'Is Team Leader',
+      'Email Verified',
+      'Attendance Status',
+      'Check-In Count',
+      'Registered Date & Time'
+    ];
+
+    function escapeCell(val) {
+      if (val === null || val === undefined) return '""';
+      const str = String(val).replace(/"/g, '""');
+      return `"${str}"`;
+    }
+
+    const lines = [headers.map(escapeCell).join(',')];
+
+    exportData.forEach(a => {
+      const refCode = a.referenceCode || a.registrations?.reference_code || a.registration?.referenceCode || a.ticket_code || 'BE-2026';
+      const pathway = a.pathway || a.registrations?.pathway || a.registration?.pathway || (a.teamName || a.teams?.team_name ? 'TEAM' : 'INDIVIDUAL');
+      const fullName = a.fullName || a.full_name || 'Participant';
+      const gender = getAttendeeGender(a) || 'N/A';
+      const email = a.email || '';
+      const phone = a.phone || '';
+      const city = a.city || 'Addis Ababa';
+      const discipline = a.discipline || 'General Participant';
+      const exp = a.experienceLevel || a.experience_level || 'Intermediate';
+      const track = a.track || a.preferred_track || 'Confidential Reporting';
+      const teamName = a.teamName || a.teams?.team_name || a.team?.teamName || '';
+      const isLeader = (a.isTeamLeader || a.is_team_leader) ? 'YES' : 'NO';
+      const verified = (a.emailVerified !== false && a.email_verified !== false) ? 'VERIFIED' : 'PENDING';
+      const isChecked = Boolean(a.checkInCount > 0 || a.check_in_count > 0 || a.checkedIn);
+      const attStatus = isChecked ? 'CHECKED IN (ENTERED)' : 'NOT CHECKED IN';
+      const checkCount = isChecked ? 1 : 0;
+      const regDate = a.submittedAt || a.created_at || a.createdAt || new Date().toISOString();
+
+      lines.push([
+        escapeCell(refCode),
+        escapeCell(pathway),
+        escapeCell(fullName),
+        escapeCell(gender),
+        escapeCell(email),
+        escapeCell(phone),
+        escapeCell(city),
+        escapeCell(discipline),
+        escapeCell(exp),
+        escapeCell(track),
+        escapeCell(teamName),
+        escapeCell(isLeader),
+        escapeCell(verified),
+        escapeCell(attStatus),
+        escapeCell(checkCount),
+        escapeCell(regDate)
+      ].join(','));
     });
+
+    // UTF-8 BOM (\uFEFF) ensures Microsoft Excel and spreadsheet programs display Amharic and Unicode properly
+    const csvBlob = new Blob(['\uFEFF' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(csvBlob);
+    const a = document.createElement('a');
+    const dateStr = new Date().toISOString().slice(0, 10);
+    const filename = format === 'excel'
+      ? `bruh_enat_attendees_${dateStr}.csv`
+      : `bruh_enat_attendees_${dateStr}.csv`;
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    URL.revokeObjectURL(url);
+    a.remove();
+
+    showToast(`Successfully exported ${exportData.length} attendees to ${format === 'excel' ? 'Excel-ready CSV' : 'CSV'}!`, 'success');
+  } finally {
+    isExportingAttendees = false;
   }
-
-  if (state.attendees.track) {
-    exportData = exportData.filter(a => {
-      const t = (a.track || a.preferred_track || '').toLowerCase();
-      return t.includes(state.attendees.track.toLowerCase());
-    });
-  }
-
-  if (state.attendees.search) {
-    const s = state.attendees.search.toLowerCase().trim();
-    exportData = exportData.filter(a => {
-      const name = (a.fullName || a.full_name || '').toLowerCase();
-      const email = (a.email || '').toLowerCase();
-      const phone = (a.phone || '').toLowerCase();
-      const ref = (a.referenceCode || a.registrations?.reference_code || a.registration?.referenceCode || '').toLowerCase();
-      const team = (a.teamName || a.teams?.team_name || a.team?.teamName || '').toLowerCase();
-      return name.includes(s) || email.includes(s) || phone.includes(s) || ref.includes(s) || team.includes(s);
-    });
-  }
-
-  const headers = [
-    'Reference Code',
-    'Pathway',
-    'Full Name',
-    'Gender',
-    'Email Address',
-    'Phone Number',
-    'City',
-    'Primary Discipline',
-    'Experience Level',
-    'Innovation Track',
-    'Team Name',
-    'Is Team Leader',
-    'Email Verified',
-    'Attendance Status',
-    'Check-In Count',
-    'Registered Date & Time'
-  ];
-
-  function escapeCell(val) {
-    if (val === null || val === undefined) return '""';
-    const str = String(val).replace(/"/g, '""');
-    return `"${str}"`;
-  }
-
-  const lines = [headers.map(escapeCell).join(',')];
-
-  exportData.forEach(a => {
-    const refCode = a.referenceCode || a.registrations?.reference_code || a.registration?.referenceCode || a.ticket_code || 'BE-2026';
-    const pathway = a.pathway || a.registrations?.pathway || a.registration?.pathway || (a.teamName || a.teams?.team_name ? 'TEAM' : 'INDIVIDUAL');
-    const fullName = a.fullName || a.full_name || 'Participant';
-    const gender = getAttendeeGender(a) || 'N/A';
-    const email = a.email || '';
-    const phone = a.phone || '';
-    const city = a.city || 'Addis Ababa';
-    const discipline = a.discipline || 'General Participant';
-    const exp = a.experienceLevel || a.experience_level || 'Intermediate';
-    const track = a.track || a.preferred_track || 'Confidential Reporting';
-    const teamName = a.teamName || a.teams?.team_name || a.team?.teamName || '';
-    const isLeader = (a.isTeamLeader || a.is_team_leader) ? 'YES' : 'NO';
-    const verified = (a.emailVerified !== false && a.email_verified !== false) ? 'VERIFIED' : 'PENDING';
-    const isChecked = Boolean(a.checkInCount > 0 || a.check_in_count > 0 || a.checkedIn);
-    const attStatus = isChecked ? 'CHECKED IN (ENTERED)' : 'NOT CHECKED IN';
-    const checkCount = isChecked ? 1 : 0;
-    const regDate = a.submittedAt || a.created_at || a.createdAt || new Date().toISOString();
-
-    lines.push([
-      escapeCell(refCode),
-      escapeCell(pathway),
-      escapeCell(fullName),
-      escapeCell(gender),
-      escapeCell(email),
-      escapeCell(phone),
-      escapeCell(city),
-      escapeCell(discipline),
-      escapeCell(exp),
-      escapeCell(track),
-      escapeCell(teamName),
-      escapeCell(isLeader),
-      escapeCell(verified),
-      escapeCell(attStatus),
-      escapeCell(checkCount),
-      escapeCell(regDate)
-    ].join(','));
-  });
-
-  // UTF-8 BOM (\uFEFF) ensures Microsoft Excel and spreadsheet programs display Amharic and Unicode properly
-  const csvBlob = new Blob(['\uFEFF' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8;' });
-  const url = URL.createObjectURL(csvBlob);
-  const a = document.createElement('a');
-  const dateStr = new Date().toISOString().slice(0, 10);
-  const filename = format === 'excel'
-    ? `bruh_enat_attendees_${dateStr}.csv`
-    : `bruh_enat_attendees_${dateStr}.csv`;
-  a.href = url;
-  a.download = filename;
-  document.body.appendChild(a);
-  a.click();
-  URL.revokeObjectURL(url);
-  a.remove();
-
-  showToast(`Successfully exported ${exportData.length} attendees to ${format === 'excel' ? 'Excel-ready CSV' : 'CSV'}!`, 'success');
 };
 
-// Download Attendance CSV (Zero-fail direct export)
+// Download Attendance CSV (Zero-fail paginated direct export)
 window.downloadAttendanceCsv = async function() {
   showToast('Preparing attendance report export...', 'info');
 
   let list = [];
 
-  // Check Supabase attendance records
+  // Check Supabase attendance records with full pagination
   const client = typeof window !== 'undefined' && window.getSupabaseClient ? window.getSupabaseClient() : null;
   if (client) {
     try {
-      const { data, error } = await client
-        .from('attendance')
-        .select('*, attendees(*, registrations(*), teams(*))')
-        .order('checked_in_at', { ascending: false });
-      if (!error && Array.isArray(data) && data.length > 0) {
+      const data = await fetchAllFromSupabase(client, 'attendance', '*, attendees(*, registrations(*), teams(*))', 'checked_in_at', false);
+      if (Array.isArray(data) && data.length > 0) {
         list = data;
       }
     } catch (e) {
